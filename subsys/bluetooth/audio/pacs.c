@@ -70,6 +70,7 @@ static uint16_t snk_available_contexts = BT_AUDIO_CONTEXT_TYPE_NONE;
 
 static sys_slist_t pacs_cbs = SYS_SLIST_STATIC_INIT(&pacs_cbs);
 static K_MUTEX_DEFINE(pacs_cbs_mutex);
+static K_MUTEX_DEFINE(pacs_mutex);
 
 #if defined(CONFIG_BT_PAC_SNK_LOC_WRITEABLE) || defined(CONFIG_BT_PAC_SRC_LOC_WRITEABLE)
 static void pacs_location_changed(struct bt_conn *conn, enum bt_audio_dir dir,
@@ -276,6 +277,24 @@ static void available_context_cfg_changed(const struct bt_gatt_attr *attr, uint1
 	LOG_DBG("attr %p value 0x%04x", attr, value);
 }
 
+static enum bt_audio_context pacs_get_available_contexts_locked(enum bt_audio_dir dir)
+{
+	switch (dir) {
+	case BT_AUDIO_DIR_SINK:
+		if (atomic_test_bit(pacs.flags, PACS_FLAG_SNK_PAC)) {
+			return snk_available_contexts;
+		}
+		break;
+	case BT_AUDIO_DIR_SOURCE:
+		if (atomic_test_bit(pacs.flags, PACS_FLAG_SRC_PAC)) {
+			return src_available_contexts;
+		}
+		break;
+	}
+
+	return BT_AUDIO_CONTEXT_TYPE_NONE;
+}
+
 static enum bt_audio_context pacs_get_available_contexts_for_conn(struct bt_conn *conn,
 								  enum bt_audio_dir dir)
 {
@@ -284,7 +303,7 @@ static enum bt_audio_context pacs_get_available_contexts_for_conn(struct bt_conn
 	client = client_lookup_conn(conn);
 	if (client == NULL) {
 		LOG_DBG("No client context for conn %p", (void *)conn);
-		return bt_pacs_get_available_contexts(dir);
+		return pacs_get_available_contexts_locked(dir);
 	}
 
 	switch (dir) {
@@ -306,19 +325,21 @@ static enum bt_audio_context pacs_get_available_contexts_for_conn(struct bt_conn
 		break;
 	}
 
-	return bt_pacs_get_available_contexts(dir);
+	return pacs_get_available_contexts_locked(dir);
 }
 
 static ssize_t available_contexts_read(struct bt_conn *conn,
 				       const struct bt_gatt_attr *attr, void *buf,
 				       uint16_t len, uint16_t offset)
 {
-	struct bt_pacs_context context = {
-		.snk = sys_cpu_to_le16(
-			pacs_get_available_contexts_for_conn(conn, BT_AUDIO_DIR_SINK)),
-		.src = sys_cpu_to_le16(
-			pacs_get_available_contexts_for_conn(conn, BT_AUDIO_DIR_SOURCE)),
-	};
+	struct bt_pacs_context context;
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+	context.snk = sys_cpu_to_le16(
+		pacs_get_available_contexts_for_conn(conn, BT_AUDIO_DIR_SINK));
+	context.src = sys_cpu_to_le16(
+		pacs_get_available_contexts_for_conn(conn, BT_AUDIO_DIR_SOURCE));
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	LOG_DBG("conn %p attr %p buf %p len %u offset %u", (void *)conn, attr, buf, len, offset);
 
@@ -362,10 +383,12 @@ static ssize_t supported_context_read(struct bt_conn *conn,
 				      const struct bt_gatt_attr *attr,
 				      void *buf, uint16_t len, uint16_t offset)
 {
-	struct bt_pacs_context context = {
-		.snk = sys_cpu_to_le16(supported_context_get(BT_AUDIO_DIR_SINK)),
-		.src = sys_cpu_to_le16(supported_context_get(BT_AUDIO_DIR_SOURCE)),
-	};
+	struct bt_pacs_context context;
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+	context.snk = sys_cpu_to_le16(supported_context_get(BT_AUDIO_DIR_SINK));
+	context.src = sys_cpu_to_le16(supported_context_get(BT_AUDIO_DIR_SOURCE));
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	LOG_DBG("conn %p attr %p buf %p len %u offset %u", (void *)conn, attr, buf, len, offset);
 
@@ -443,7 +466,9 @@ static ssize_t snk_read(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 		return BT_GATT_ERR(BT_ATT_ERR_INSUFFICIENT_RESOURCES);
 	}
 
+	bt_audio_mutex_lock_forever(&pacs_mutex);
 	get_pac_records(&snk_pac_list, &read_buf);
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	ret_val = bt_gatt_attr_read(conn, attr, buf, len, offset, read_buf.data,
 				    read_buf.len);
@@ -468,7 +493,11 @@ static ssize_t snk_loc_read(struct bt_conn *conn,
 			    const struct bt_gatt_attr *attr, void *buf,
 			    uint16_t len, uint16_t offset)
 {
-	uint32_t location = sys_cpu_to_le32(pacs_snk_location);
+	uint32_t location;
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+	location = sys_cpu_to_le32(pacs_snk_location);
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	LOG_DBG("conn %p attr %p buf %p len %u offset %u", (void *)conn, attr, buf, len, offset);
 
@@ -527,14 +556,22 @@ static ssize_t snk_loc_write(struct bt_conn *conn,
 		return BT_GATT_ERR(BT_ATT_ERR_WRITE_REQ_REJECTED);
 	}
 
+	bool changed;
+
 	location = (enum bt_audio_location)sys_get_le32(data);
 	if (location > BT_AUDIO_LOCATION_MASK) {
 		LOG_DBG("Invalid location value: 0x%08X", location);
 		return BT_GATT_ERR(BT_ATT_ERR_WRITE_REQ_REJECTED);
 	}
 
-	if (location != pacs_snk_location) {
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+	changed = (location != pacs_snk_location);
+	if (changed) {
 		set_snk_location(location);
+	}
+	bt_audio_mutex_unlock(&pacs_mutex);
+
+	if (changed) {
 		pacs_location_changed(conn, BT_AUDIO_DIR_SINK, location);
 	}
 
@@ -558,7 +595,9 @@ static ssize_t src_read(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 		return BT_GATT_ERR(BT_ATT_ERR_INSUFFICIENT_RESOURCES);
 	}
 
+	bt_audio_mutex_lock_forever(&pacs_mutex);
 	get_pac_records(&src_pac_list, &read_buf);
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	ret_val = bt_gatt_attr_read(conn, attr, buf, len, offset, read_buf.data,
 				    read_buf.len);
@@ -583,7 +622,11 @@ static ssize_t src_loc_read(struct bt_conn *conn,
 			    const struct bt_gatt_attr *attr, void *buf,
 			    uint16_t len, uint16_t offset)
 {
-	uint32_t location = sys_cpu_to_le32(pacs_src_location);
+	uint32_t location;
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+	location = sys_cpu_to_le32(pacs_src_location);
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	LOG_DBG("conn %p attr %p buf %p len %u offset %u", (void *)conn, attr, buf, len, offset);
 
@@ -642,14 +685,22 @@ static ssize_t src_loc_write(struct bt_conn *conn,
 		return BT_GATT_ERR(BT_ATT_ERR_WRITE_REQ_REJECTED);
 	}
 
+	bool changed;
+
 	location = (enum bt_audio_location)sys_get_le32(data);
 	if (location > BT_AUDIO_LOCATION_MASK) {
 		LOG_DBG("Invalid location value: 0x%08X", location);
 		return BT_GATT_ERR(BT_ATT_ERR_WRITE_REQ_REJECTED);
 	}
 
-	if (location != pacs_src_location) {
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+	changed = (location != pacs_src_location);
+	if (changed) {
 		set_src_location(location);
+	}
+	bt_audio_mutex_unlock(&pacs_mutex);
+
+	if (changed) {
 		pacs_location_changed(conn, BT_AUDIO_DIR_SOURCE, location);
 	}
 
@@ -892,11 +943,23 @@ int bt_pacs_register(const struct bt_pacs_register_param *param)
 		return -EINVAL;
 	}
 
-	if (atomic_test_and_set_bit(pacs.flags, PACS_FLAG_REGISTERED)) {
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+
+	if (atomic_test_bit(pacs.flags, PACS_FLAG_SVC_CHANGING)) {
+		LOG_DBG("Service change already in progress");
+		bt_audio_mutex_unlock(&pacs_mutex);
+
+		return -EBUSY;
+	}
+
+	if (atomic_test_bit(pacs.flags, PACS_FLAG_REGISTERED)) {
 		LOG_DBG("PACS already registered");
+		bt_audio_mutex_unlock(&pacs_mutex);
 
 		return -EALREADY;
 	}
+
+	atomic_set_bit(pacs.flags, PACS_FLAG_SVC_CHANGING);
 
 	/* Save registration param so we can guard functions accordingly */
 #if defined(CONFIG_BT_PAC_SNK)
@@ -915,10 +978,19 @@ int bt_pacs_register(const struct bt_pacs_register_param *param)
 	/* Remove characteristics if necessary */
 	configure_pacs_char(param);
 
+	bt_audio_mutex_unlock(&pacs_mutex);
+
 	err = bt_gatt_service_register(&pacs_svc);
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+
 	if (err != 0) {
 		LOG_DBG("Failed to register PACS in gatt DB: %d", err);
+		memcpy(pacs_svc.attrs, &_pacs_attrs, sizeof(_pacs_attrs));
+		pacs_svc.attr_count = ARRAY_SIZE(pacs_attrs);
 		atomic_clear_bit(pacs.flags, PACS_FLAG_REGISTERED);
+		atomic_clear_bit(pacs.flags, PACS_FLAG_SVC_CHANGING);
+		bt_audio_mutex_unlock(&pacs_mutex);
 
 		return -ENOEXEC;
 	}
@@ -960,6 +1032,11 @@ int bt_pacs_register(const struct bt_pacs_register_param *param)
 	}
 #endif /* CONFIG_BT_PAC_SRC_LOC_NOTIFIABLE */
 
+	atomic_set_bit(pacs.flags, PACS_FLAG_REGISTERED);
+	atomic_clear_bit(pacs.flags, PACS_FLAG_SVC_CHANGING);
+
+	bt_audio_mutex_unlock(&pacs_mutex);
+
 	return 0;
 }
 
@@ -967,20 +1044,29 @@ int bt_pacs_unregister(void)
 {
 	int err;
 
-	if (!atomic_test_bit(pacs.flags, PACS_FLAG_REGISTERED)) {
-		LOG_DBG("No pacs instance registered");
+	bt_audio_mutex_lock_forever(&pacs_mutex);
 
-		return -EALREADY;
-	}
-
-	if (atomic_test_and_set_bit(pacs.flags, PACS_FLAG_SVC_CHANGING)) {
+	if (atomic_test_bit(pacs.flags, PACS_FLAG_SVC_CHANGING)) {
 		LOG_DBG("Service change already in progress");
-		atomic_clear_bit(pacs.flags, PACS_FLAG_SVC_CHANGING);
+		bt_audio_mutex_unlock(&pacs_mutex);
 
 		return -EBUSY;
 	}
 
+	if (!atomic_test_bit(pacs.flags, PACS_FLAG_REGISTERED)) {
+		LOG_DBG("No pacs instance registered");
+		bt_audio_mutex_unlock(&pacs_mutex);
+
+		return -EALREADY;
+	}
+
+	atomic_set_bit(pacs.flags, PACS_FLAG_SVC_CHANGING);
+
+	bt_audio_mutex_unlock(&pacs_mutex);
+
 	err = bt_gatt_service_unregister(&pacs_svc);
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
 
 	/* If unregistration was successful, make sure to reset pacs_attrs so it can be used for
 	 * new registrations
@@ -988,6 +1074,7 @@ int bt_pacs_unregister(void)
 	if (err != 0) {
 		LOG_DBG("Failed to unregister PACS");
 		atomic_clear_bit(pacs.flags, PACS_FLAG_SVC_CHANGING);
+		bt_audio_mutex_unlock(&pacs_mutex);
 
 		return err;
 	}
@@ -1016,6 +1103,8 @@ int bt_pacs_unregister(void)
 	atomic_clear_bit(pacs.flags, PACS_FLAG_REGISTERED);
 	atomic_clear_bit(pacs.flags, PACS_FLAG_SVC_CHANGING);
 
+	bt_audio_mutex_unlock(&pacs_mutex);
+
 	return err;
 }
 
@@ -1026,6 +1115,7 @@ static int pac_notify_loc(struct bt_conn *conn, enum bt_audio_dir dir)
 	int err;
 	const struct bt_uuid *uuid;
 
+	bt_audio_mutex_lock_forever(&pacs_mutex);
 	switch (dir) {
 #if defined(CONFIG_BT_PAC_SNK_LOC_NOTIFIABLE)
 	case BT_AUDIO_DIR_SINK:
@@ -1040,8 +1130,10 @@ static int pac_notify_loc(struct bt_conn *conn, enum bt_audio_dir dir)
 		break;
 #endif /* CONFIG_BT_PAC_SRC_LOC_NOTIFIABLE */
 	default:
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -EINVAL;
 	}
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	err = pacs_gatt_notify(conn, uuid, pacs_svc.attrs, &location_le, sizeof(location_le));
 	if (err != 0 && err != -ENOTCONN) {
@@ -1082,9 +1174,15 @@ static int pac_notify(struct bt_conn *conn, enum bt_audio_dir dir)
 		return err;
 	}
 
+	bt_audio_mutex_lock_forever(&pacs_mutex);
 	pac = pacs_get_pac(dir);
-	__ASSERT(pac, "Failed to get pacs.\n");
+	if (pac == NULL) {
+		bt_audio_mutex_unlock(&pacs_mutex);
+		k_sem_give(&read_buf_sem);
+		return 0;
+	}
 	get_pac_records(pac, &read_buf);
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	err = pacs_gatt_notify(conn, uuid, pacs_svc.attrs,
 			       read_buf.data, read_buf.len);
@@ -1100,13 +1198,15 @@ static int pac_notify(struct bt_conn *conn, enum bt_audio_dir dir)
 
 static int available_contexts_notify(struct bt_conn *conn)
 {
-	struct bt_pacs_context context = {
-		.snk = sys_cpu_to_le16(
-			pacs_get_available_contexts_for_conn(conn, BT_AUDIO_DIR_SINK)),
-		.src = sys_cpu_to_le16(
-			pacs_get_available_contexts_for_conn(conn, BT_AUDIO_DIR_SOURCE)),
-	};
+	struct bt_pacs_context context;
 	int err;
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+	context.snk = sys_cpu_to_le16(
+		pacs_get_available_contexts_for_conn(conn, BT_AUDIO_DIR_SINK));
+	context.src = sys_cpu_to_le16(
+		pacs_get_available_contexts_for_conn(conn, BT_AUDIO_DIR_SOURCE));
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	err = pacs_gatt_notify(conn, BT_UUID_PACS_AVAILABLE_CONTEXT, pacs_svc.attrs,
 				  &context, sizeof(context));
@@ -1121,11 +1221,13 @@ static int available_contexts_notify(struct bt_conn *conn)
 #if defined(CONFIG_BT_PACS_SUPPORTED_CONTEXT_NOTIFIABLE)
 static int supported_contexts_notify(struct bt_conn *conn)
 {
-	struct bt_pacs_context context = {
-		.snk = sys_cpu_to_le16(supported_context_get(BT_AUDIO_DIR_SINK)),
-		.src = sys_cpu_to_le16(supported_context_get(BT_AUDIO_DIR_SOURCE)),
-	};
+	struct bt_pacs_context context;
 	int err;
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+	context.snk = sys_cpu_to_le16(supported_context_get(BT_AUDIO_DIR_SINK));
+	context.src = sys_cpu_to_le16(supported_context_get(BT_AUDIO_DIR_SOURCE));
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	err = pacs_gatt_notify(conn, BT_UUID_PACS_SUPPORTED_CONTEXT, pacs_svc.attrs,
 				  &context, sizeof(context));
@@ -1227,7 +1329,49 @@ static void notify_cb(struct bt_conn *conn, void *data)
 		return;
 	}
 
+	struct bt_gatt_attr *available_ctx_attr;
+#if defined(CONFIG_BT_PACS_SUPPORTED_CONTEXT_NOTIFIABLE)
+	struct bt_gatt_attr *supported_ctx_attr;
+#endif /* CONFIG_BT_PACS_SUPPORTED_CONTEXT_NOTIFIABLE */
+#if defined(CONFIG_BT_PAC_SNK_NOTIFIABLE)
+	struct bt_gatt_attr *snk_pac_attr;
+#endif /* CONFIG_BT_PAC_SNK_NOTIFIABLE */
+#if defined(CONFIG_BT_PAC_SNK_LOC_NOTIFIABLE)
+	struct bt_gatt_attr *snk_pac_loc_attr;
+#endif /* CONFIG_BT_PAC_SNK_LOC_NOTIFIABLE */
+#if defined(CONFIG_BT_PAC_SRC_NOTIFIABLE)
+	struct bt_gatt_attr *src_pac_attr;
+#endif /* CONFIG_BT_PAC_SRC_NOTIFIABLE */
+#if defined(CONFIG_BT_PAC_SRC_LOC_NOTIFIABLE)
+	struct bt_gatt_attr *src_pac_loc_attr;
+#endif /* CONFIG_BT_PAC_SRC_LOC_NOTIFIABLE */
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+	if (atomic_test_bit(pacs.flags, PACS_FLAG_SVC_CHANGING) ||
+	    !atomic_test_bit(pacs.flags, PACS_FLAG_REGISTERED)) {
+		bt_audio_mutex_unlock(&pacs_mutex);
+		return;
+	}
+
 	client = client_lookup_conn(conn);
+	available_ctx_attr = pacs.available_ctx_attr;
+#if defined(CONFIG_BT_PACS_SUPPORTED_CONTEXT_NOTIFIABLE)
+	supported_ctx_attr = pacs.supported_ctx_attr;
+#endif /* CONFIG_BT_PACS_SUPPORTED_CONTEXT_NOTIFIABLE */
+#if defined(CONFIG_BT_PAC_SNK_NOTIFIABLE)
+	snk_pac_attr = pacs.snk_pac_attr;
+#endif /* CONFIG_BT_PAC_SNK_NOTIFIABLE */
+#if defined(CONFIG_BT_PAC_SNK_LOC_NOTIFIABLE)
+	snk_pac_loc_attr = pacs.snk_pac_loc_attr;
+#endif /* CONFIG_BT_PAC_SNK_LOC_NOTIFIABLE */
+#if defined(CONFIG_BT_PAC_SRC_NOTIFIABLE)
+	src_pac_attr = pacs.src_pac_attr;
+#endif /* CONFIG_BT_PAC_SRC_NOTIFIABLE */
+#if defined(CONFIG_BT_PAC_SRC_LOC_NOTIFIABLE)
+	src_pac_loc_attr = pacs.src_pac_loc_attr;
+#endif /* CONFIG_BT_PAC_SRC_LOC_NOTIFIABLE */
+	bt_audio_mutex_unlock(&pacs_mutex);
+
 	if (client == NULL) {
 		return;
 	}
@@ -1238,8 +1382,9 @@ static void notify_cb(struct bt_conn *conn, void *data)
 	}
 
 #if defined(CONFIG_BT_PAC_SNK_NOTIFIABLE)
-	if (atomic_test_bit(client->flags, FLAG_SINK_PAC_CHANGED) &&
-	    bt_gatt_is_subscribed(conn, pacs.snk_pac_attr, BT_GATT_CCC_NOTIFY)) {
+	if (snk_pac_attr != NULL &&
+	    atomic_test_bit(client->flags, FLAG_SINK_PAC_CHANGED) &&
+	    bt_gatt_is_subscribed(conn, snk_pac_attr, BT_GATT_CCC_NOTIFY)) {
 		LOG_DBG("Notifying Sink PAC");
 		err = pac_notify(conn, BT_AUDIO_DIR_SINK);
 		if (err == 0) {
@@ -1249,8 +1394,9 @@ static void notify_cb(struct bt_conn *conn, void *data)
 #endif /* CONFIG_BT_PAC_SNK_NOTIFIABLE */
 
 #if defined(CONFIG_BT_PAC_SNK_LOC_NOTIFIABLE)
-	if (atomic_test_bit(client->flags, FLAG_SINK_AUDIO_LOCATIONS_CHANGED) &&
-	    bt_gatt_is_subscribed(conn, pacs.snk_pac_loc_attr, BT_GATT_CCC_NOTIFY)) {
+	if (snk_pac_loc_attr != NULL &&
+	    atomic_test_bit(client->flags, FLAG_SINK_AUDIO_LOCATIONS_CHANGED) &&
+	    bt_gatt_is_subscribed(conn, snk_pac_loc_attr, BT_GATT_CCC_NOTIFY)) {
 		LOG_DBG("Notifying Sink Audio Location");
 		err = pac_notify_loc(conn, BT_AUDIO_DIR_SINK);
 		if (err == 0) {
@@ -1260,8 +1406,9 @@ static void notify_cb(struct bt_conn *conn, void *data)
 #endif /* CONFIG_BT_PAC_SNK_LOC_NOTIFIABLE */
 
 #if defined(CONFIG_BT_PAC_SRC_NOTIFIABLE)
-	if (atomic_test_bit(client->flags, FLAG_SOURCE_PAC_CHANGED) &&
-	    bt_gatt_is_subscribed(conn, pacs.src_pac_attr, BT_GATT_CCC_NOTIFY)) {
+	if (src_pac_attr != NULL &&
+	    atomic_test_bit(client->flags, FLAG_SOURCE_PAC_CHANGED) &&
+	    bt_gatt_is_subscribed(conn, src_pac_attr, BT_GATT_CCC_NOTIFY)) {
 		LOG_DBG("Notifying Source PAC");
 		err = pac_notify(conn, BT_AUDIO_DIR_SOURCE);
 		if (err == 0) {
@@ -1271,8 +1418,9 @@ static void notify_cb(struct bt_conn *conn, void *data)
 #endif /* CONFIG_BT_PAC_SRC_NOTIFIABLE */
 
 #if defined(CONFIG_BT_PAC_SRC_LOC_NOTIFIABLE)
-	if (atomic_test_bit(client->flags, FLAG_SOURCE_AUDIO_LOCATIONS_CHANGED) &&
-	    bt_gatt_is_subscribed(conn, pacs.src_pac_loc_attr, BT_GATT_CCC_NOTIFY)) {
+	if (src_pac_loc_attr != NULL &&
+	    atomic_test_bit(client->flags, FLAG_SOURCE_AUDIO_LOCATIONS_CHANGED) &&
+	    bt_gatt_is_subscribed(conn, src_pac_loc_attr, BT_GATT_CCC_NOTIFY)) {
 		LOG_DBG("Notifying Source Audio Location");
 		err = pac_notify_loc(conn, BT_AUDIO_DIR_SOURCE);
 		if (err == 0) {
@@ -1281,8 +1429,9 @@ static void notify_cb(struct bt_conn *conn, void *data)
 	}
 #endif /* CONFIG_BT_PAC_SRC_LOC_NOTIFIABLE */
 
-	if (atomic_test_bit(client->flags, FLAG_AVAILABLE_AUDIO_CONTEXT_CHANGED) &&
-	    bt_gatt_is_subscribed(conn, pacs.available_ctx_attr, BT_GATT_CCC_NOTIFY)) {
+	if (available_ctx_attr != NULL &&
+	    atomic_test_bit(client->flags, FLAG_AVAILABLE_AUDIO_CONTEXT_CHANGED) &&
+	    bt_gatt_is_subscribed(conn, available_ctx_attr, BT_GATT_CCC_NOTIFY)) {
 		LOG_DBG("Notifying Available Contexts");
 		err = available_contexts_notify(conn);
 		if (err == 0) {
@@ -1291,8 +1440,9 @@ static void notify_cb(struct bt_conn *conn, void *data)
 	}
 
 #if defined(CONFIG_BT_PACS_SUPPORTED_CONTEXT_NOTIFIABLE)
-	if (atomic_test_bit(client->flags, FLAG_SUPPORTED_AUDIO_CONTEXT_CHANGED) &&
-	    bt_gatt_is_subscribed(conn, pacs.supported_ctx_attr, BT_GATT_CCC_NOTIFY)) {
+	if (supported_ctx_attr != NULL &&
+	    atomic_test_bit(client->flags, FLAG_SUPPORTED_AUDIO_CONTEXT_CHANGED) &&
+	    bt_gatt_is_subscribed(conn, supported_ctx_attr, BT_GATT_CCC_NOTIFY)) {
 		LOG_DBG("Notifying Supported Contexts");
 		err = supported_contexts_notify(conn);
 		if (err == 0) {
@@ -1330,10 +1480,13 @@ static void pacs_auth_pairing_complete(struct bt_conn *conn, bool bonded)
 		return;
 	}
 
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+
 	/* Check if already in list, and do nothing if it is */
 	for (size_t i = 0U; i < ARRAY_SIZE(pacs.clients); i++) {
 		if (atomic_test_bit(pacs.clients[i].flags, FLAG_ACTIVE) &&
 		    bt_addr_le_eq(bt_conn_get_dst(conn), &pacs.clients[i].addr)) {
+			bt_audio_mutex_unlock(&pacs_mutex);
 			return;
 		}
 	}
@@ -1343,17 +1496,22 @@ static void pacs_auth_pairing_complete(struct bt_conn *conn, bool bonded)
 		if (!atomic_test_bit(pacs.clients[i].flags, FLAG_ACTIVE)) {
 			atomic_set_bit(pacs.clients[i].flags, FLAG_ACTIVE);
 			memcpy(&pacs.clients[i].addr, bt_conn_get_dst(conn), sizeof(bt_addr_le_t));
+			bt_audio_mutex_unlock(&pacs_mutex);
 
 			/* Send out all pending notifications */
 			deferred_nfy_work_schedule(K_NO_WAIT);
 			return;
 		}
 	}
+
+	bt_audio_mutex_unlock(&pacs_mutex);
 }
 
 static void pacs_bond_deleted(uint8_t id, const bt_addr_le_t *peer)
 {
 	ARG_UNUSED(id);
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
 
 	/* Find the device entry to delete */
 	for (size_t i = 0U; i < ARRAY_SIZE(pacs.clients); i++) {
@@ -1364,9 +1522,11 @@ static void pacs_bond_deleted(uint8_t id, const bt_addr_le_t *peer)
 				atomic_clear_bit(pacs.clients[i].flags, j);
 			}
 			(void)memset(&pacs.clients[i].addr, 0, sizeof(bt_addr_le_t));
-			return;
+			break;
 		}
 	}
+
+	bt_audio_mutex_unlock(&pacs_mutex);
 }
 
 static void pacs_security_changed(struct bt_conn *conn, bt_security_t level,
@@ -1420,8 +1580,11 @@ static void pacs_disconnected(struct bt_conn *conn, uint8_t reason)
 		return;
 	}
 
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+
 	client = client_lookup_conn(conn);
 	if (client == NULL) {
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return;
 	}
 
@@ -1450,6 +1613,8 @@ static void pacs_disconnected(struct bt_conn *conn, uint8_t reason)
 		atomic_set_bit_to(client->flags, FLAG_AVAILABLE_AUDIO_CONTEXT_CHANGED, old != new);
 	}
 #endif /* CONFIG_BT_PAC_SRC */
+
+	bt_audio_mutex_unlock(&pacs_mutex);
 }
 
 BT_CONN_CB_DEFINE(conn_callbacks) = {
@@ -1471,27 +1636,33 @@ void bt_pacs_cap_foreach(enum bt_audio_dir dir, bt_pacs_cap_foreach_func_t func,
 		return;
 	}
 
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+
 	pac = pacs_get_pac(dir);
-	if (!pac) {
-		return;
+	if (pac != NULL) {
+		foreach_cap(pac, func, user_data);
 	}
 
-	foreach_cap(pac, func, user_data);
+	bt_audio_mutex_unlock(&pacs_mutex);
 }
 
 static void add_bonded_addr_to_client_list(const struct bt_bond_info *info, void *data)
 {
 	ARG_UNUSED(data);
 
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+
 	for (uint8_t i = 0U; i < ARRAY_SIZE(pacs.clients); i++) {
-		/* Check if device is registered, it not, add it */
+		/* Check if device is registered, if not, add it */
 		if (!atomic_test_bit(pacs.clients[i].flags, FLAG_ACTIVE)) {
 			atomic_set_bit(pacs.clients[i].flags, FLAG_ACTIVE);
 			memcpy(&pacs.clients[i].addr, &info->addr, sizeof(bt_addr_le_t));
 			LOG_DBG("Added %s to bonded list\n", bt_addr_le_str(&pacs.clients[i].addr));
-			return;
+			break;
 		}
 	}
+
+	bt_audio_mutex_unlock(&pacs_mutex);
 }
 
 /* Register Audio Capability */
@@ -1499,6 +1670,7 @@ int bt_pacs_cap_register(enum bt_audio_dir dir, struct bt_pacs_cap *cap)
 {
 	const struct bt_audio_codec_cap *codec_cap;
 	static bool first_register;
+	bool do_first_register = false;
 	sys_slist_t *pac;
 
 	if (!cap || !cap->codec_cap) {
@@ -1507,8 +1679,11 @@ int bt_pacs_cap_register(enum bt_audio_dir dir, struct bt_pacs_cap *cap)
 
 	codec_cap = cap->codec_cap;
 
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+
 	pac = pacs_get_pac(dir);
 	if (!pac) {
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -EINVAL;
 	}
 
@@ -1518,15 +1693,8 @@ int bt_pacs_cap_register(enum bt_audio_dir dir, struct bt_pacs_cap *cap)
 	sys_slist_append(pac, &cap->_node);
 
 	if (!first_register) {
-		__maybe_unused int err;
-
-		err = bt_conn_auth_info_cb_register(&auth_callbacks);
-		__ASSERT(err == 0, "Failed to register auth_info callbacks: %d", err);
-
-		/* Restore bonding list */
-		bt_foreach_bond(BT_ID_DEFAULT, add_bonded_addr_to_client_list, NULL);
-
 		first_register = true;
+		do_first_register = true;
 	}
 
 	if (IS_ENABLED(CONFIG_BT_PAC_SNK_NOTIFIABLE) && dir == BT_AUDIO_DIR_SINK) {
@@ -1537,6 +1705,18 @@ int bt_pacs_cap_register(enum bt_audio_dir dir, struct bt_pacs_cap *cap)
 	if (IS_ENABLED(CONFIG_BT_PAC_SRC_NOTIFIABLE) && dir == BT_AUDIO_DIR_SOURCE) {
 		pacs_set_notify_bit(FLAG_SOURCE_PAC_CHANGED);
 		deferred_nfy_work_schedule(K_NO_WAIT);
+	}
+
+	bt_audio_mutex_unlock(&pacs_mutex);
+
+	if (do_first_register) {
+		__maybe_unused int err;
+
+		err = bt_conn_auth_info_cb_register(&auth_callbacks);
+		__ASSERT(err == 0, "Failed to register auth_info callbacks: %d", err);
+
+		/* Restore bonding list */
+		bt_foreach_bond(BT_ID_DEFAULT, add_bonded_addr_to_client_list, NULL);
 	}
 
 	return 0;
@@ -1551,39 +1731,40 @@ int bt_pacs_cap_unregister(enum bt_audio_dir dir, struct bt_pacs_cap *cap)
 		return -EINVAL;
 	}
 
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+
 	pac = pacs_get_pac(dir);
 	if (!pac) {
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -EINVAL;
 	}
 
 	LOG_DBG("cap %p dir %s", cap, bt_audio_dir_to_str(dir));
 
 	if (!sys_slist_find_and_remove(pac, &cap->_node)) {
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -ENOENT;
 	}
 
-	switch (dir) {
-#if defined(CONFIG_BT_PAC_SNK_NOTIFIABLE)
-	case BT_AUDIO_DIR_SINK:
+	if (IS_ENABLED(CONFIG_BT_PAC_SNK_NOTIFIABLE) && dir == BT_AUDIO_DIR_SINK) {
 		pacs_set_notify_bit(FLAG_SINK_PAC_CHANGED);
 		deferred_nfy_work_schedule(K_NO_WAIT);
-		break;
-#endif /* CONFIG_BT_PAC_SNK_NOTIFIABLE) */
-#if defined(CONFIG_BT_PAC_SRC_NOTIFIABLE)
-	case BT_AUDIO_DIR_SOURCE:
+	} else if (IS_ENABLED(CONFIG_BT_PAC_SRC_NOTIFIABLE) && dir == BT_AUDIO_DIR_SOURCE) {
 		pacs_set_notify_bit(FLAG_SOURCE_PAC_CHANGED);
 		deferred_nfy_work_schedule(K_NO_WAIT);
-		break;
-#endif /* CONFIG_BT_PAC_SRC_NOTIFIABLE */
-	default:
-		return -EINVAL;
+	} else {
+		/* No notification configured for this direction */
 	}
+
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	return 0;
 }
 
 int bt_pacs_set_location(enum bt_audio_dir dir, enum bt_audio_location location)
 {
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+
 	switch (dir) {
 	case BT_AUDIO_DIR_SINK:
 		set_snk_location(location);
@@ -1592,19 +1773,26 @@ int bt_pacs_set_location(enum bt_audio_dir dir, enum bt_audio_location location)
 		set_src_location(location);
 		break;
 	default:
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -EINVAL;
 	}
+
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	return 0;
 }
 
 int bt_pacs_get_location(enum bt_audio_dir dir, enum bt_audio_location *location)
 {
+	int err = -EINVAL;
+
 	if (location == NULL) {
 		LOG_DBG("location is NULL");
 
 		return -EINVAL;
 	}
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
 
 	switch (dir) {
 #if defined(CONFIG_BT_PAC_SNK_LOC)
@@ -1612,32 +1800,34 @@ int bt_pacs_get_location(enum bt_audio_dir dir, enum bt_audio_location *location
 		if (!atomic_test_bit(pacs.flags, PACS_FLAG_REGISTERED) ||
 		    !atomic_test_bit(pacs.flags, PACS_FLAG_SNK_LOC)) {
 			LOG_DBG("Sink location not registered");
-
-			return -ENOENT;
+			err = -ENOENT;
+		} else {
+			*location = (enum bt_audio_location)pacs_snk_location;
+			err = 0;
 		}
-
-		*location = (enum bt_audio_location)pacs_snk_location;
-
-		return 0;
+		break;
 #endif /* CONFIG_BT_PAC_SNK_LOC */
 #if defined(CONFIG_BT_PAC_SRC_LOC)
 	case BT_AUDIO_DIR_SOURCE:
 		if (!atomic_test_bit(pacs.flags, PACS_FLAG_REGISTERED) ||
 		    !atomic_test_bit(pacs.flags, PACS_FLAG_SRC_LOC)) {
 			LOG_DBG("Source location not registered");
-
-			return -ENOENT;
+			err = -ENOENT;
+		} else {
+			*location = (enum bt_audio_location)pacs_src_location;
+			err = 0;
 		}
-
-		*location = (enum bt_audio_location)pacs_src_location;
-
-		return 0;
+		break;
 #endif /* CONFIG_BT_PAC_SRC_LOC */
 	default:
 		LOG_DBG("Invalid dir %d or no location support", dir);
-
-		return -EINVAL;
+		err = -EINVAL;
+		break;
 	}
+
+	bt_audio_mutex_unlock(&pacs_mutex);
+
+	return err;
 }
 
 int bt_pacs_register_cb(struct bt_pacs_cb *cb)
@@ -1702,45 +1892,61 @@ int bt_pacs_unregister_cb(struct bt_pacs_cb *cb)
 
 int bt_pacs_set_available_contexts(enum bt_audio_dir dir, enum bt_audio_context contexts)
 {
+	int err = -EINVAL;
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+
 	if (!atomic_test_bit(pacs.flags, PACS_FLAG_REGISTERED)) {
-		return -EINVAL;
-	}
-	switch (dir) {
-	case BT_AUDIO_DIR_SINK:
-		if (atomic_test_bit(pacs.flags, PACS_FLAG_SNK_PAC)) {
-			return set_available_contexts(contexts, &snk_available_contexts,
-						      supported_context_get(dir));
-		}
-		return -EINVAL;
-	case BT_AUDIO_DIR_SOURCE:
-		if (atomic_test_bit(pacs.flags, PACS_FLAG_SRC_PAC)) {
-			return set_available_contexts(contexts, &src_available_contexts,
-						      supported_context_get(dir));
-		}
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -EINVAL;
 	}
 
-	return -EINVAL;
+	switch (dir) {
+	case BT_AUDIO_DIR_SINK:
+		if (atomic_test_bit(pacs.flags, PACS_FLAG_SNK_PAC)) {
+			err = set_available_contexts(contexts, &snk_available_contexts,
+						     supported_context_get(dir));
+		}
+		break;
+	case BT_AUDIO_DIR_SOURCE:
+		if (atomic_test_bit(pacs.flags, PACS_FLAG_SRC_PAC)) {
+			err = set_available_contexts(contexts, &src_available_contexts,
+						     supported_context_get(dir));
+		}
+		break;
+	default:
+		break;
+	}
+
+	bt_audio_mutex_unlock(&pacs_mutex);
+
+	return err;
 }
 
 int bt_pacs_conn_set_available_contexts_for_conn(struct bt_conn *conn, enum bt_audio_dir dir,
 						 enum bt_audio_context *contexts)
 {
-	enum bt_audio_context old = pacs_get_available_contexts_for_conn(conn, dir);
+	enum bt_audio_context old;
 	struct bt_conn_info info = { 0 };
 	struct pacs_client *client;
+	bool notify = false;
 	int err;
-
-	client = client_lookup_conn(conn);
-	if (client == NULL) {
-		return -ENOENT;
-	}
 
 	err = bt_conn_get_info(conn, &info);
 	if (err < 0) {
 		LOG_ERR("Could not get conn info: %d", err);
 		return err;
 	}
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+
+	client = client_lookup_conn(conn);
+	if (client == NULL) {
+		bt_audio_mutex_unlock(&pacs_mutex);
+		return -ENOENT;
+	}
+
+	old = pacs_get_available_contexts_for_conn(conn, dir);
 
 	switch (dir) {
 #if defined(CONFIG_BT_PAC_SNK)
@@ -1754,6 +1960,7 @@ int bt_pacs_conn_set_available_contexts_for_conn(struct bt_conn *conn, enum bt_a
 			break;
 		}
 
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -EINVAL;
 #endif /* CONFIG_BT_PAC_SNK */
 #if defined(CONFIG_BT_PAC_SRC)
@@ -1767,21 +1974,23 @@ int bt_pacs_conn_set_available_contexts_for_conn(struct bt_conn *conn, enum bt_a
 			break;
 		}
 
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -EINVAL;
 #endif /* CONFIG_BT_PAC_SRC */
 	default:
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -EINVAL;
 	}
 
-	if (pacs_get_available_contexts_for_conn(conn, dir) == old) {
-		/* No change. Skip notification */
-		return 0;
+	if (pacs_get_available_contexts_for_conn(conn, dir) != old) {
+		atomic_set_bit(client->flags, FLAG_AVAILABLE_AUDIO_CONTEXT_CHANGED);
+		notify = (info.security.level > BT_SECURITY_L1);
 	}
 
-	atomic_set_bit(client->flags, FLAG_AVAILABLE_AUDIO_CONTEXT_CHANGED);
+	bt_audio_mutex_unlock(&pacs_mutex);
 
 	/* Send notification on encrypted link only */
-	if (info.security.level > BT_SECURITY_L1) {
+	if (notify) {
 		deferred_nfy_work_schedule(K_NO_WAIT);
 	}
 
@@ -1792,6 +2001,9 @@ int bt_pacs_set_supported_contexts(enum bt_audio_dir dir, enum bt_audio_context 
 {
 	uint16_t *supported_contexts = NULL;
 	uint16_t *available_contexts = NULL;
+	int err;
+
+	bt_audio_mutex_lock_forever(&pacs_mutex);
 
 	switch (dir) {
 	case BT_AUDIO_DIR_SINK:
@@ -1801,8 +2013,10 @@ int bt_pacs_set_supported_contexts(enum bt_audio_dir dir, enum bt_audio_context 
 			available_contexts = &snk_available_contexts;
 			break;
 		}
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -EINVAL;
 #endif /* CONFIG_BT_PAC_SNK */
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -ENOTSUP;
 	case BT_AUDIO_DIR_SOURCE:
 #if defined(CONFIG_BT_PAC_SRC)
@@ -1811,47 +2025,53 @@ int bt_pacs_set_supported_contexts(enum bt_audio_dir dir, enum bt_audio_context 
 			available_contexts = &src_available_contexts;
 			break;
 		}
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -EINVAL;
 #endif /* CONFIG_BT_PAC_SRC */
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -ENOTSUP;
 	default:
+		bt_audio_mutex_unlock(&pacs_mutex);
 		return -EINVAL;
 	}
 
 	if (IS_ENABLED(CONFIG_BT_PACS_SUPPORTED_CONTEXT_NOTIFIABLE) || *supported_contexts == 0U) {
-		return set_supported_contexts(contexts, supported_contexts, available_contexts);
+		err = set_supported_contexts(contexts, supported_contexts, available_contexts);
+	} else {
+		err = -EALREADY;
 	}
 
-	return -EALREADY;
+	bt_audio_mutex_unlock(&pacs_mutex);
+
+	return err;
 }
 
 enum bt_audio_context bt_pacs_get_available_contexts(enum bt_audio_dir dir)
 {
-	switch (dir) {
-	case BT_AUDIO_DIR_SINK:
-		if (atomic_test_bit(pacs.flags, PACS_FLAG_SNK_PAC)) {
-			return snk_available_contexts;
-		}
-		break;
-	case BT_AUDIO_DIR_SOURCE:
-		if (atomic_test_bit(pacs.flags, PACS_FLAG_SRC_PAC)) {
-			return src_available_contexts;
-		}
-		break;
-	}
+	enum bt_audio_context contexts;
 
-	return BT_AUDIO_CONTEXT_TYPE_NONE;
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+	contexts = pacs_get_available_contexts_locked(dir);
+	bt_audio_mutex_unlock(&pacs_mutex);
+
+	return contexts;
 }
 
 enum bt_audio_context bt_pacs_get_available_contexts_for_conn(struct bt_conn *conn,
 							      enum bt_audio_dir dir)
 {
+	enum bt_audio_context contexts;
+
 	if (conn == NULL) {
 		LOG_ERR("NULL conn");
 		return BT_AUDIO_CONTEXT_TYPE_NONE;
 	}
 
-	return pacs_get_available_contexts_for_conn(conn, dir);
+	bt_audio_mutex_lock_forever(&pacs_mutex);
+	contexts = pacs_get_available_contexts_for_conn(conn, dir);
+	bt_audio_mutex_unlock(&pacs_mutex);
+
+	return contexts;
 }
 
 struct codec_cap_lookup_id_data {
